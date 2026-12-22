@@ -1,0 +1,14 @@
+{
+  "name": "tigr_bootimg",
+  "description": "Android boot.img and vendor_boot.img header v0-v4 parser and packer, in pure Tigr.",
+  "summary": "",
+  "domain": "",
+  "use_when": "",
+  "keywords": [],
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "bootimg"
+  ],
+  "verified_targets": []
+}
