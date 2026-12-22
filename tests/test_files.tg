@@ -1,0 +1,132 @@
+import tigrfs_windows as fs
+from bootimg.files import bootimg_file_unpack, bootimg_file_pack
+from bootimg import BootImage, VendorBoot, VendorRamdisk, bootimg_pack, vendor_pack, bootimg_unpack
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+
+
+def fill(n: int, seed: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append((i * 5 + seed) & 255)
+        i += 1
+    return out
+
+
+base: str = fs.path_join(fs.temp_dir(), "tigr_bootimg_test")
+if fs.exists(base):
+    fs.remove_all(base)
+fs.create_dir_all(base)
+
+# boot v2
+b: BootImage = BootImage()
+b.version = 2
+b.kernel = fill(5000, 1)
+b.ramdisk = fill(300, 2)
+b.dtb = fill(700, 3)
+b.cmdline = "console=ttyS0,115200 loglevel=7"
+b.name = "dev"
+b.id = fill(32, 4)
+b.tail = fill(100, 5)
+src1: str = fs.path_join(base, "boot.img")
+fs.write_file(src1, bootimg_pack(b))
+d1: str = fs.path_join(base, "boot_dir")
+t.ok(bootimg_file_unpack(src1, d1) == "boot", "unpack kind")
+t.ok(fs.is_file(fs.path_join(d1, "kernel")) and fs.is_file(fs.path_join(d1, "ramdisk.img")) and fs.is_file(fs.path_join(d1, "header.txt")), "section files written")
+t.ok(not fs.exists(fs.path_join(d1, "second")), "empty section not written")
+t.ok(fs.read_file(fs.path_join(d1, "kernel")) == b.kernel, "kernel file content")
+out1: str = fs.path_join(base, "boot_out.img")
+t.ok(bootimg_file_pack(d1, out1) == "boot", "pack kind")
+t.ok(fs.read_file(out1) == fs.read_file(src1), "boot file round trip")
+
+# Replace the ramdisk in the folder and repack.
+fs.write_file(fs.path_join(d1, "ramdisk.img"), fill(9000, 6))
+out1b: str = fs.path_join(base, "boot_new.img")
+bootimg_file_pack(d1, out1b)
+t.ok(bootimg_unpack(fs.read_file(out1b)).ramdisk == fill(9000, 6), "replaced ramdisk is packed")
+
+# vendor v4
+v: VendorBoot = VendorBoot()
+v.version = 4
+v.vendor_ramdisk = fill(400, 7)
+v.dtb = fill(50, 8)
+v.bootconfig = fill(30, 9)
+v.cmdline = "x=y"
+e: VendorRamdisk = VendorRamdisk()
+e.size = 400
+e.offset = 0
+e.kind = 1
+e.name = "platform"
+e.board_id = [1, 2, 3]
+v.table = [e]
+src2: str = fs.path_join(base, "vendor_boot.img")
+fs.write_file(src2, vendor_pack(v))
+d2: str = fs.path_join(base, "vendor_dir")
+t.ok(bootimg_file_unpack(src2, d2) == "vendor", "vendor unpack kind")
+out2: str = fs.path_join(base, "vendor_out.img")
+bootimg_file_pack(d2, out2)
+t.ok(fs.read_file(out2) == fs.read_file(src2), "vendor file round trip")
+
+# Errors.
+bad: bool = False
+try:
+    bootimg_file_unpack(out2 + ".none", fs.path_join(base, "x"))
+except Exception:
+    bad = True
+t.ok(bad, "missing source raises")
+junk: str = fs.path_join(base, "junk.bin")
+fs.write_file(junk, fill(100, 1))
+bad = False
+try:
+    bootimg_file_unpack(junk, fs.path_join(base, "y"))
+except ValueError:
+    bad = True
+t.ok(bad, "non-image rejected")
+bad = False
+try:
+    bootimg_file_pack(fs.path_join(base, "nothing"), fs.path_join(base, "z.img"))
+except ValueError:
+    bad = True
+t.ok(bad, "folder without header.txt rejected")
+
+# Optional: real images listed (one path per line) in <temp>\tigr_bootimg_real.txt are round-tripped too.
+real: str = ""
+try:
+    real = fs.read_text(fs.path_join(fs.temp_dir(), "tigr_bootimg_real.txt"))
+except Exception:
+    real = ""
+for line in real.split("\n"):
+    p: str = line
+    if len(p) > 0 and p[len(p) - 1] == "\r":
+        p = p[0:len(p) - 1]
+    if len(p) > 0 and fs.is_file(p):
+        rd: str = fs.path_join(base, "real_dir")
+        if fs.exists(rd):
+            fs.remove_all(rd)
+        bootimg_file_unpack(p, rd)
+        ro: str = fs.path_join(base, "real_out.img")
+        bootimg_file_pack(rd, ro)
+        t.ok(fs.read_file(ro) == fs.read_file(p), "real image round trip: " + p)
+
+fs.remove_all(base)
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")

@@ -1,14 +1,31 @@
 {
-  "name": "tigr_bootimg",
-  "description": "Android boot.img and vendor_boot.img header v0-v4 parser and packer, in pure Tigr.",
-  "summary": "",
-  "domain": "",
-  "use_when": "",
-  "keywords": [],
-  "latest": "",
-  "versions": {},
-  "imports": [
-    "bootimg"
-  ],
-  "verified_targets": []
+    "name":  "tigr_bootimg",
+    "description":  "Android boot.img and vendor_boot.img (header v0-v4) parser and packer, in pure Tigr.",
+    "summary":  "Split Android boot.img (header v0-v4, incl. old Samsung layouts) and vendor_boot.img (v3-v4) into kernel, ramdisk, dtb and friends, and build them back byte for byte, in memory or to and from a folder.",
+    "domain":  "android-device",
+    "use_when":  "Unpack or repack boot.img, recovery.img, init_boot.img and vendor_boot.img; the ramdisk stays compressed cpio, use tigr_cpio and a decompressor for its contents.",
+    "keywords":  [
+                     "boot.img",
+                     "bootimg",
+                     "vendor_boot",
+                     "init_boot",
+                     "recovery",
+                     "mkbootimg",
+                     "unpackbootimg",
+                     "android",
+                     "ramdisk",
+                     "kernel",
+                     "dtb",
+                     "rom"
+                 ],
+    "latest":  "",
+    "versions":  {
+
+                 },
+    "imports":  [
+                    "bootimg"
+                ],
+    "verified_targets":  [
+
+                         ]
 }

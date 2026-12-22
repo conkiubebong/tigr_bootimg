@@ -1,1 +1,685 @@
-# bootimg: public re-exports for tigr_bootimg
+"""Android boot.img (header v0-v4) and vendor_boot.img (header v3-v4) over
+integer byte lists: parse into sections, build back byte for byte.
+
+Layout, from AOSP `bootimg.h` / `mkbootimg.py` (little endian, sections are
+padded to `page_size`):
+  boot v0-v2: header page, kernel, ramdisk, second, [recovery_dtbo v1+], [dtb v2]
+  boot v3-v4: 4096-byte header page, kernel, ramdisk, [boot signature v4]
+  vendor v3-v4: header, vendor ramdisk, dtb, [ramdisk table, bootconfig v4]
+Bytes after the last section (for example an AVB footer) are kept in `tail`.
+"""
+
+BOOT_MAGIC: list[int] = [65, 78, 68, 82, 79, 73, 68, 33]
+VENDOR_MAGIC: list[int] = [86, 78, 68, 82, 66, 79, 79, 84]
+BOOT_HDR_V0_SIZE: int = 1632
+BOOT_HDR_V1_SIZE: int = 1648
+BOOT_HDR_V2_SIZE: int = 1660
+BOOT_HDR_V3_SIZE: int = 1580
+BOOT_HDR_V4_SIZE: int = 1584
+VENDOR_HDR_V3_SIZE: int = 2112
+VENDOR_HDR_V4_SIZE: int = 2128
+VENDOR_TABLE_ENTRY_SIZE: int = 108
+BOOT_V3_PAGE: int = 4096
+
+
+class VendorRamdisk:
+    """One entry of the vendor ramdisk table (vendor_boot v4)."""
+    size: int
+    offset: int
+    kind: int
+    name: str
+    board_id: list[int]
+
+    def __init__(self) -> None:
+        self.size = 0
+        self.offset = 0
+        self.kind = 0
+        self.name = ""
+        self.board_id = []
+
+
+class BootImage:
+    """A boot.img split into its parts. Fields a header version does not have
+    stay empty or zero. `cmdline` joins the cmdline and extra_cmdline fields
+    of v0-v2. `header_pad` keeps non-zero bytes after the header inside its
+    page. A v0 image whose version field holds a size (old Samsung layout)
+    stores that device tree section in `dtb`."""
+    version: int
+    page_size: int
+    kernel_addr: int
+    ramdisk_addr: int
+    second_addr: int
+    tags_addr: int
+    dtb_addr: int
+    os_version: int
+    name: str
+    cmdline: str
+    id: list[int]
+    kernel: list[int]
+    ramdisk: list[int]
+    second: list[int]
+    recovery_dtbo: list[int]
+    dtb: list[int]
+    signature: list[int]
+    header_pad: list[int]
+    tail: list[int]
+
+    def __init__(self) -> None:
+        self.version = 0
+        self.page_size = 2048
+        self.kernel_addr = 0x10008000
+        self.ramdisk_addr = 0x11000000
+        self.second_addr = 0x10F00000
+        self.tags_addr = 0x10000100
+        self.dtb_addr = 0
+        self.os_version = 0
+        self.name = ""
+        self.cmdline = ""
+        self.id = []
+        self.kernel = []
+        self.ramdisk = []
+        self.second = []
+        self.recovery_dtbo = []
+        self.dtb = []
+        self.signature = []
+        self.header_pad = []
+        self.tail = []
+
+
+class VendorBoot:
+    """A vendor_boot.img split into its parts. For v4, `vendor_ramdisk` is the
+    concatenation of all fragments and `table` says where each one lies."""
+    version: int
+    page_size: int
+    kernel_addr: int
+    ramdisk_addr: int
+    tags_addr: int
+    dtb_addr: int
+    name: str
+    cmdline: str
+    vendor_ramdisk: list[int]
+    dtb: list[int]
+    table: list[VendorRamdisk]
+    bootconfig: list[int]
+    tail: list[int]
+
+    def __init__(self) -> None:
+        self.version = 3
+        self.page_size = 4096
+        self.kernel_addr = 0x10008000
+        self.ramdisk_addr = 0x11000000
+        self.tags_addr = 0x10000100
+        self.dtb_addr = 0
+        self.name = ""
+        self.cmdline = ""
+        self.vendor_ramdisk = []
+        self.dtb = []
+        self.table = []
+        self.bootconfig = []
+        self.tail = []
+
+
+def u32le(data: list[int], offset: int) -> int:
+    """Little-endian u32 at `offset`."""
+    return (data[offset] & 255) | ((data[offset + 1] & 255) << 8) | ((data[offset + 2] & 255) << 16) | ((data[offset + 3] & 255) << 24)
+
+
+def u64le(data: list[int], offset: int) -> int:
+    """Little-endian u64 at `offset` (values above 2^63 are not supported)."""
+    return u32le(data, offset) | (u32le(data, offset + 4) << 32)
+
+
+def put_u32le(out: list[int], value: int) -> None:
+    """Append `value` as a little-endian u32."""
+    out.append(value & 255)
+    out.append((value >> 8) & 255)
+    out.append((value >> 16) & 255)
+    out.append((value >> 24) & 255)
+
+
+def put_u64le(out: list[int], value: int) -> None:
+    """Append `value` as a little-endian u64."""
+    put_u32le(out, value & 0xFFFFFFFF)
+    put_u32le(out, (value >> 32) & 0xFFFFFFFF)
+
+
+def align_up(n: int, page: int) -> int:
+    """`n` rounded up to a multiple of `page`."""
+    return ((n + page - 1) // page) * page
+
+
+def put_padded(out: list[int], part: list[int], page: int) -> None:
+    """Append `part` then zeros up to the next multiple of `page` (nothing for an empty part)."""
+    out.extend(part)
+    pad: int = align_up(len(part), page) - len(part)
+    i: int = 0
+    while i < pad:
+        out.append(0)
+        i += 1
+
+
+def _c_string(data: list[int], offset: int, limit: int) -> str:
+    """Text of the NUL-terminated field at `offset` that is at most `limit` bytes."""
+    s: str = ""
+    i: int = 0
+    while i < limit:
+        b: int = data[offset + i] & 255
+        if b == 0:
+            break
+        s += chr(b)
+        i += 1
+    return s
+
+
+def _put_field(out: list[int], text: str, size: int) -> None:
+    """Append `text` zero padded to exactly `size` bytes; raises ValueError when it does not fit."""
+    if len(text) > size:
+        raise ValueError("bootimg: text field longer than " + str(size) + " bytes")
+    i: int = 0
+    while i < len(text):
+        out.append(ord(text[i]) & 255)
+        i += 1
+    while i < size:
+        out.append(0)
+        i += 1
+
+
+def _slice(data: list[int], start: int, size: int, what: str) -> list[int]:
+    if start < 0 or size < 0 or start + size > len(data):
+        raise ValueError("bootimg: " + what + " is truncated")
+    return data[start:start + size]
+
+
+def _boot_hdr_size(ver: int) -> int:
+    if ver == 1:
+        return BOOT_HDR_V1_SIZE
+    if ver == 2:
+        return BOOT_HDR_V2_SIZE
+    return BOOT_HDR_V0_SIZE
+
+
+def _header_pad(data: list[int], hdr_size: int, page: int) -> list[int]:
+    """Bytes between the header and the end of its page, without trailing zeros."""
+    end: int = align_up(hdr_size, page)
+    if end > len(data):
+        end = len(data)
+    if hdr_size >= end:
+        return []
+    while end > hdr_size and data[end - 1] == 0:
+        end -= 1
+    return data[hdr_size:end]
+
+
+def _put_header_pad(out: list[int], pad: list[int], hdr_size: int, page: int) -> None:
+    """Write `pad` right after the header (at `hdr_size`) and zeros up to the page end."""
+    while len(out) < hdr_size:
+        out.append(0)
+    out.extend(pad)
+    while len(out) < align_up(hdr_size, page):
+        out.append(0)
+
+
+def _page_ok(page: int) -> None:
+    if page < 512 or page > 1048576 or (page & (page - 1)) != 0:
+        raise ValueError("bootimg: invalid page size " + str(page))
+
+
+def bootimg_kind(data: list[int]) -> str:
+    """"boot" for an ANDROID! image, "vendor" for VNDRBOOT, "" otherwise."""
+    if len(data) >= 8 and data[0:8] == BOOT_MAGIC:
+        return "boot"
+    if len(data) >= 8 and data[0:8] == VENDOR_MAGIC:
+        return "vendor"
+    return ""
+
+
+def os_version_make(a: int, b: int, c: int, year: int, month: int) -> int:
+    """Pack Android version a.b.c and security patch year-month into the header field."""
+    return ((a << 14 | b << 7 | c) << 11) | (((year - 2000) & 127) << 4) | (month & 15)
+
+
+def os_version_text(v: int) -> str:
+    """Android version "a.b.c" of the packed field."""
+    ver: int = v >> 11
+    return str((ver >> 14) & 127) + "." + str((ver >> 7) & 127) + "." + str(ver & 127)
+
+
+def os_patch_text(v: int) -> str:
+    """Security patch "YYYY-MM" of the packed field ("" when unset)."""
+    if v & 2047 == 0:
+        return ""
+    m: int = v & 15
+    ms: str = str(m)
+    if m < 10:
+        ms = "0" + ms
+    return str(2000 + ((v >> 4) & 127)) + "-" + ms
+
+
+def _rol(x: int, n: int) -> int:
+    return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
+
+
+def sha1(data: list[int]) -> list[int]:
+    """SHA-1 digest (20 bytes) of `data`."""
+    h0: int = 0x67452301
+    h1: int = 0xEFCDAB89
+    h2: int = 0x98BADCFE
+    h3: int = 0x10325476
+    h4: int = 0xC3D2E1F0
+    msg: list[int] = []
+    msg.extend(data)
+    msg.append(128)
+    while len(msg) % 64 != 56:
+        msg.append(0)
+    bits: int = len(data) * 8
+    j: int = 7
+    while j >= 0:
+        msg.append((bits >> (j * 8)) & 255)
+        j -= 1
+    w: list[int] = []
+    k: int = 0
+    while k < 80:
+        w.append(0)
+        k += 1
+    pos: int = 0
+    while pos < len(msg):
+        t: int = 0
+        while t < 16:
+            o: int = pos + t * 4
+            w[t] = (msg[o] << 24) | (msg[o + 1] << 16) | (msg[o + 2] << 8) | msg[o + 3]
+            t += 1
+        while t < 80:
+            w[t] = _rol(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1)
+            t += 1
+        a: int = h0
+        b: int = h1
+        c: int = h2
+        d: int = h3
+        e: int = h4
+        t = 0
+        while t < 80:
+            f: int = 0
+            kk: int = 0
+            if t < 20:
+                f = (b & c) | ((~b & 0xFFFFFFFF) & d)
+                kk = 0x5A827999
+            elif t < 40:
+                f = b ^ c ^ d
+                kk = 0x6ED9EBA1
+            elif t < 60:
+                f = (b & c) | (b & d) | (c & d)
+                kk = 0x8F1BBCDC
+            else:
+                f = b ^ c ^ d
+                kk = 0xCA62C1D6
+            tmp: int = (_rol(a, 5) + f + e + kk + w[t]) & 0xFFFFFFFF
+            e = d
+            d = c
+            c = _rol(b, 30)
+            b = a
+            a = tmp
+            t += 1
+        h0 = (h0 + a) & 0xFFFFFFFF
+        h1 = (h1 + b) & 0xFFFFFFFF
+        h2 = (h2 + c) & 0xFFFFFFFF
+        h3 = (h3 + d) & 0xFFFFFFFF
+        h4 = (h4 + e) & 0xFFFFFFFF
+        pos += 64
+    out: list[int] = []
+    put_u32be(out, h0)
+    put_u32be(out, h1)
+    put_u32be(out, h2)
+    put_u32be(out, h3)
+    put_u32be(out, h4)
+    return out
+
+
+def put_u32be(out: list[int], value: int) -> None:
+    """Append `value` as a big-endian u32."""
+    out.append((value >> 24) & 255)
+    out.append((value >> 16) & 255)
+    out.append((value >> 8) & 255)
+    out.append(value & 255)
+
+
+def bootimg_compute_id(img: BootImage) -> list[int]:
+    """The 32-byte `id` mkbootimg writes for header v0-v2: SHA-1 over each
+    section followed by its size, zero padded."""
+    buf: list[int] = []
+    buf.extend(img.kernel)
+    put_u32le(buf, len(img.kernel))
+    buf.extend(img.ramdisk)
+    put_u32le(buf, len(img.ramdisk))
+    buf.extend(img.second)
+    put_u32le(buf, len(img.second))
+    if img.version > 0:
+        buf.extend(img.recovery_dtbo)
+        put_u32le(buf, len(img.recovery_dtbo))
+    if img.version > 1:
+        buf.extend(img.dtb)
+        put_u32le(buf, len(img.dtb))
+    d: list[int] = sha1(buf)
+    while len(d) < 32:
+        d.append(0)
+    return d
+
+
+def bootimg_update_id(img: BootImage) -> None:
+    """Recompute `img.id` after sections changed (v0-v2 only; v3+ has no id)."""
+    if img.version < 3:
+        img.id = bootimg_compute_id(img)
+
+
+def bootimg_unpack(data: list[int]) -> BootImage:
+    """Split a boot.img into parts. Raises ValueError for bad magic, an
+    unsupported header version, or section sizes that run past the data."""
+    if len(data) < 48 or data[0:8] != BOOT_MAGIC:
+        raise ValueError("bootimg: not an ANDROID! boot image")
+    img: BootImage = BootImage()
+    ver: int = u32le(data, 40)
+    if ver > 4:
+        # Old v0 images keep unrelated data here (e.g. Samsung). Treat as v0.
+        ver = 0
+    img.version = ver
+    if ver >= 3:
+        if len(data) < BOOT_HDR_V3_SIZE:
+            raise ValueError("bootimg: header is truncated")
+        ksize: int = u32le(data, 8)
+        rsize: int = u32le(data, 12)
+        img.os_version = u32le(data, 16)
+        img.page_size = BOOT_V3_PAGE
+        img.cmdline = _c_string(data, 44, 1536)
+        ssize: int = 0
+        if ver == 4:
+            if len(data) < BOOT_HDR_V4_SIZE:
+                raise ValueError("bootimg: v4 header is truncated")
+            ssize = u32le(data, 1580)
+        if ver == 4:
+            img.header_pad = _header_pad(data, BOOT_HDR_V4_SIZE, BOOT_V3_PAGE)
+        else:
+            img.header_pad = _header_pad(data, BOOT_HDR_V3_SIZE, BOOT_V3_PAGE)
+        pos: int = BOOT_V3_PAGE
+        img.kernel = _slice(data, pos, ksize, "kernel")
+        pos += align_up(ksize, BOOT_V3_PAGE)
+        img.ramdisk = _slice(data, pos, rsize, "ramdisk")
+        pos += align_up(rsize, BOOT_V3_PAGE)
+        if ver == 4:
+            img.signature = _slice(data, pos, ssize, "boot signature")
+            pos += align_up(ssize, BOOT_V3_PAGE)
+        if pos < len(data):
+            img.tail = data[pos:len(data)]
+        return img
+    ksz: int = u32le(data, 8)
+    img.kernel_addr = u32le(data, 12)
+    rsz: int = u32le(data, 16)
+    img.ramdisk_addr = u32le(data, 20)
+    ssz: int = u32le(data, 24)
+    img.second_addr = u32le(data, 28)
+    img.tags_addr = u32le(data, 32)
+    img.page_size = u32le(data, 36)
+    _page_ok(img.page_size)
+    img.os_version = u32le(data, 44)
+    if len(data) < BOOT_HDR_V0_SIZE:
+        raise ValueError("bootimg: header is truncated")
+    img.name = _c_string(data, 48, 16)
+    cmd: str = _c_string(data, 64, 512)
+    if len(cmd) == 512:
+        cmd += _c_string(data, 608, 1024)
+    img.cmdline = cmd
+    img.id = data[576:608]
+    dsz: int = 0
+    rdsz: int = 0
+    if ver >= 1:
+        if len(data) < BOOT_HDR_V1_SIZE:
+            raise ValueError("bootimg: v1 header is truncated")
+        rdsz = u32le(data, 1632)
+    if ver >= 2:
+        if len(data) < BOOT_HDR_V2_SIZE:
+            raise ValueError("bootimg: v2 header is truncated")
+        dsz = u32le(data, 1648)
+        img.dtb_addr = u64le(data, 1652)
+    if ver == 0:
+        dsz = u32le(data, 40)
+        if dsz > 4 and dsz > len(data):
+            raise ValueError("bootimg: device tree section is truncated")
+        if dsz <= 4:
+            dsz = 0
+    p: int = img.page_size
+    img.header_pad = _header_pad(data, _boot_hdr_size(ver), p)
+    pos2: int = align_up(_boot_hdr_size(ver), p)
+    img.kernel = _slice(data, pos2, ksz, "kernel")
+    pos2 += align_up(ksz, p)
+    img.ramdisk = _slice(data, pos2, rsz, "ramdisk")
+    pos2 += align_up(rsz, p)
+    img.second = _slice(data, pos2, ssz, "second stage")
+    pos2 += align_up(ssz, p)
+    if ver == 0:
+        img.dtb = _slice(data, pos2, dsz, "device tree")
+        pos2 += align_up(dsz, p)
+    if ver >= 1:
+        img.recovery_dtbo = _slice(data, pos2, rdsz, "recovery dtbo")
+        pos2 += align_up(rdsz, p)
+    if ver >= 2:
+        img.dtb = _slice(data, pos2, dsz, "dtb")
+        pos2 += align_up(dsz, p)
+    if pos2 < len(data):
+        img.tail = data[pos2:len(data)]
+    return img
+
+
+def bootimg_pack(img: BootImage) -> list[int]:
+    """Build the boot.img bytes. `id` is written as is (use
+    `bootimg_update_id` after changing sections). Raises ValueError for an
+    unsupported version, a bad page size or an over-long text field."""
+    if img.version < 0 or img.version > 4:
+        raise ValueError("bootimg: unsupported header version " + str(img.version))
+    out: list[int] = []
+    out.extend(BOOT_MAGIC)
+    if img.version >= 3:
+        put_u32le(out, len(img.kernel))
+        put_u32le(out, len(img.ramdisk))
+        put_u32le(out, img.os_version)
+        if img.version == 4:
+            put_u32le(out, BOOT_HDR_V4_SIZE)
+        else:
+            put_u32le(out, BOOT_HDR_V3_SIZE)
+        put_u32le(out, 0)
+        put_u32le(out, 0)
+        put_u32le(out, 0)
+        put_u32le(out, 0)
+        put_u32le(out, img.version)
+        _put_field(out, img.cmdline, 1536)
+        if img.version == 4:
+            put_u32le(out, len(img.signature))
+        hs3: int = BOOT_HDR_V3_SIZE
+        if img.version == 4:
+            hs3 = BOOT_HDR_V4_SIZE
+        _put_header_pad(out, img.header_pad, hs3, BOOT_V3_PAGE)
+        put_padded(out, img.kernel, BOOT_V3_PAGE)
+        put_padded(out, img.ramdisk, BOOT_V3_PAGE)
+        if img.version == 4:
+            put_padded(out, img.signature, BOOT_V3_PAGE)
+        out.extend(img.tail)
+        return out
+    _page_ok(img.page_size)
+    put_u32le(out, len(img.kernel))
+    put_u32le(out, img.kernel_addr)
+    put_u32le(out, len(img.ramdisk))
+    put_u32le(out, img.ramdisk_addr)
+    put_u32le(out, len(img.second))
+    put_u32le(out, img.second_addr)
+    put_u32le(out, img.tags_addr)
+    put_u32le(out, img.page_size)
+    if img.version == 0:
+        put_u32le(out, len(img.dtb))
+    else:
+        put_u32le(out, img.version)
+    put_u32le(out, img.os_version)
+    _put_field(out, img.name, 16)
+    first: str = img.cmdline
+    extra: str = ""
+    if len(first) > 512:
+        extra = first[512:len(first)]
+        first = first[0:512]
+    if len(extra) > 1024:
+        raise ValueError("bootimg: command line is longer than 1536 bytes")
+    _put_field(out, first, 512)
+    idb: list[int] = []
+    idb.extend(img.id)
+    while len(idb) < 32:
+        idb.append(0)
+    out.extend(idb[0:32])
+    _put_field(out, extra, 1024)
+    if img.version >= 1:
+        put_u32le(out, len(img.recovery_dtbo))
+        p: int = img.page_size
+        off: int = p + align_up(len(img.kernel), p) + align_up(len(img.ramdisk), p) + align_up(len(img.second), p)
+        put_u64le(out, off)
+        if img.version == 1:
+            put_u32le(out, BOOT_HDR_V1_SIZE)
+        else:
+            put_u32le(out, BOOT_HDR_V2_SIZE)
+    if img.version >= 2:
+        put_u32le(out, len(img.dtb))
+        put_u64le(out, img.dtb_addr)
+    _put_header_pad(out, img.header_pad, _boot_hdr_size(img.version), img.page_size)
+    put_padded(out, img.kernel, img.page_size)
+    put_padded(out, img.ramdisk, img.page_size)
+    put_padded(out, img.second, img.page_size)
+    if img.version == 0:
+        put_padded(out, img.dtb, img.page_size)
+    if img.version >= 1:
+        put_padded(out, img.recovery_dtbo, img.page_size)
+    if img.version >= 2:
+        put_padded(out, img.dtb, img.page_size)
+    out.extend(img.tail)
+    return out
+
+
+def vendor_unpack(data: list[int]) -> VendorBoot:
+    """Split a vendor_boot.img (v3 or v4). Raises ValueError for bad magic,
+    another header version or sections that run past the data."""
+    if len(data) < VENDOR_HDR_V3_SIZE or data[0:8] != VENDOR_MAGIC:
+        raise ValueError("bootimg: not a VNDRBOOT vendor boot image")
+    v: VendorBoot = VendorBoot()
+    v.version = u32le(data, 8)
+    if v.version != 3 and v.version != 4:
+        raise ValueError("bootimg: unsupported vendor_boot version " + str(v.version))
+    v.page_size = u32le(data, 12)
+    _page_ok(v.page_size)
+    v.kernel_addr = u32le(data, 16)
+    v.ramdisk_addr = u32le(data, 20)
+    rsz: int = u32le(data, 24)
+    v.cmdline = _c_string(data, 28, 2048)
+    v.tags_addr = u32le(data, 2076)
+    v.name = _c_string(data, 2080, 16)
+    hsz: int = u32le(data, 2096)
+    dsz: int = u32le(data, 2100)
+    v.dtb_addr = u64le(data, 2104)
+    tsz: int = 0
+    tnum: int = 0
+    tent: int = 0
+    bsz: int = 0
+    if v.version == 4:
+        if len(data) < VENDOR_HDR_V4_SIZE:
+            raise ValueError("bootimg: v4 header is truncated")
+        tsz = u32le(data, 2112)
+        tnum = u32le(data, 2116)
+        tent = u32le(data, 2120)
+        bsz = u32le(data, 2124)
+        if tnum > 0 and tent < VENDOR_TABLE_ENTRY_SIZE:
+            raise ValueError("bootimg: vendor ramdisk table entry is too small")
+        if tsz != tnum * tent and tnum > 0:
+            raise ValueError("bootimg: vendor ramdisk table size is inconsistent")
+    p: int = v.page_size
+    hdr: int = VENDOR_HDR_V3_SIZE
+    if v.version == 4:
+        hdr = VENDOR_HDR_V4_SIZE
+    pos: int = align_up(hdr, p)
+    v.vendor_ramdisk = _slice(data, pos, rsz, "vendor ramdisk")
+    pos += align_up(rsz, p)
+    v.dtb = _slice(data, pos, dsz, "dtb")
+    pos += align_up(dsz, p)
+    if v.version == 4:
+        raw: list[int] = _slice(data, pos, tsz, "vendor ramdisk table")
+        i: int = 0
+        while i < tnum:
+            o: int = i * tent
+            e: VendorRamdisk = VendorRamdisk()
+            e.size = u32le(raw, o)
+            e.offset = u32le(raw, o + 4)
+            e.kind = u32le(raw, o + 8)
+            e.name = _c_string(raw, o + 12, 32)
+            e.board_id = []
+            k: int = 0
+            while k < 16:
+                e.board_id.append(u32le(raw, o + 44 + k * 4))
+                k += 1
+            if e.offset + e.size > rsz:
+                raise ValueError("bootimg: vendor ramdisk fragment runs past the ramdisk")
+            v.table.append(e)
+            i += 1
+        pos += align_up(tsz, p)
+        v.bootconfig = _slice(data, pos, bsz, "bootconfig")
+        pos += align_up(bsz, p)
+    if pos < len(data):
+        v.tail = data[pos:len(data)]
+    return v
+
+
+def vendor_fragment(v: VendorBoot, index: int) -> list[int]:
+    """The bytes of vendor ramdisk fragment `index` (v4 table)."""
+    if index < 0 or index >= len(v.table):
+        raise ValueError("bootimg: no such vendor ramdisk fragment")
+    e: VendorRamdisk = v.table[index]
+    return v.vendor_ramdisk[e.offset:e.offset + e.size]
+
+
+def vendor_pack(v: VendorBoot) -> list[int]:
+    """Build vendor_boot.img bytes. For v4 the table is written as given."""
+    if v.version != 3 and v.version != 4:
+        raise ValueError("bootimg: unsupported vendor_boot version " + str(v.version))
+    _page_ok(v.page_size)
+    out: list[int] = []
+    out.extend(VENDOR_MAGIC)
+    put_u32le(out, v.version)
+    put_u32le(out, v.page_size)
+    put_u32le(out, v.kernel_addr)
+    put_u32le(out, v.ramdisk_addr)
+    put_u32le(out, len(v.vendor_ramdisk))
+    _put_field(out, v.cmdline, 2048)
+    put_u32le(out, v.tags_addr)
+    _put_field(out, v.name, 16)
+    if v.version == 4:
+        put_u32le(out, VENDOR_HDR_V4_SIZE)
+    else:
+        put_u32le(out, VENDOR_HDR_V3_SIZE)
+    put_u32le(out, len(v.dtb))
+    put_u64le(out, v.dtb_addr)
+    if v.version == 4:
+        put_u32le(out, len(v.table) * VENDOR_TABLE_ENTRY_SIZE)
+        put_u32le(out, len(v.table))
+        put_u32le(out, VENDOR_TABLE_ENTRY_SIZE)
+        put_u32le(out, len(v.bootconfig))
+    while len(out) < align_up(len(out), v.page_size):
+        out.append(0)
+    put_padded(out, v.vendor_ramdisk, v.page_size)
+    put_padded(out, v.dtb, v.page_size)
+    if v.version == 4:
+        tb: list[int] = []
+        for e in v.table:
+            put_u32le(tb, e.size)
+            put_u32le(tb, e.offset)
+            put_u32le(tb, e.kind)
+            _put_field(tb, e.name, 32)
+            k: int = 0
+            while k < 16:
+                bid: int = 0
+                if k < len(e.board_id):
+                    bid = e.board_id[k]
+                put_u32le(tb, bid)
+                k += 1
+        put_padded(out, tb, v.page_size)
+        put_padded(out, v.bootconfig, v.page_size)
+    out.extend(v.tail)
+    return out

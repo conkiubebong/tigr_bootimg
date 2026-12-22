@@ -1,0 +1,269 @@
+from bootimg import BootImage, VendorBoot, VendorRamdisk, bootimg_kind, bootimg_unpack, bootimg_pack
+from bootimg import vendor_unpack, vendor_pack, vendor_fragment, sha1, bootimg_compute_id, bootimg_update_id
+from bootimg import os_version_make, os_version_text, os_patch_text, u32le, u64le, align_up
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+
+
+def fill(n: int, seed: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append((i * 7 + seed) & 255)
+        i += 1
+    return out
+
+
+def hexs(d: list[int]) -> str:
+    digits: str = "0123456789abcdef"
+    s: str = ""
+    for b in d:
+        s += digits[(b >> 4) & 15] + digits[b & 15]
+    return s
+
+
+def raises(f: list[int], kind: str) -> bool:
+    try:
+        if kind == "boot":
+            bootimg_unpack(f)
+        else:
+            vendor_unpack(f)
+    except ValueError:
+        return True
+    return False
+
+
+# SHA-1 known answers.
+t.ok(hexs(sha1([])) == "da39a3ee5e6b4b0d3255bfef95601890afd80709", "sha1 empty")
+t.ok(hexs(sha1([97, 98, 99])) == "a9993e364706816aba3e25717850c26c9cd0d89d", "sha1 abc")
+long56: list[int] = []
+for ch in "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq":
+    long56.append(ord(ch))
+t.ok(hexs(sha1(long56)) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1", "sha1 two blocks")
+
+# OS version packing.
+v: int = os_version_make(13, 0, 0, 2023, 5)
+t.ok(os_version_text(v) == "13.0.0" and os_patch_text(v) == "2023-05", "os version text")
+t.ok(os_patch_text(os_version_make(11, 2, 1, 2020, 12)) == "2020-12" and os_version_text(os_version_make(11, 2, 1, 2020, 12)) == "11.2.1", "os version 11.2.1")
+t.ok(os_patch_text(0) == "", "no patch level")
+
+# Header v0, 2048-byte pages, hand-checked offsets.
+a: BootImage = BootImage()
+a.version = 0
+a.kernel = fill(3000, 1)
+a.ramdisk = fill(100, 2)
+a.second = []
+a.name = "myboot"
+a.cmdline = "console=ttyS0 androidboot.hardware=x"
+a.os_version = v
+bytes0: list[int] = bootimg_pack(a)
+t.ok(bootimg_kind(bytes0) == "boot", "kind boot")
+t.ok(len(bytes0) == 2048 + 4096 + 2048, "v0 size is header+kernel+ramdisk pages")
+t.ok(u32le(bytes0, 8) == 3000 and u32le(bytes0, 16) == 100 and u32le(bytes0, 36) == 2048 and u32le(bytes0, 40) == 0, "v0 header fields")
+t.ok(bytes0[2048] == 1 and bytes0[2048 + 4096] == 2, "v0 section offsets")
+b: BootImage = bootimg_unpack(bytes0)
+t.ok(b.kernel == a.kernel and b.ramdisk == a.ramdisk and b.second == [] and b.name == "myboot", "v0 unpack content")
+t.ok(b.cmdline == a.cmdline and b.os_version == v and b.page_size == 2048 and b.version == 0, "v0 unpack fields")
+t.ok(bootimg_pack(b) == bytes0, "v0 round trip")
+
+# Long command line goes through extra_cmdline and comes back whole.
+c: BootImage = BootImage()
+long_cmd: str = ""
+i: int = 0
+while i < 700:
+    long_cmd += chr(97 + i % 26)
+    i += 1
+c.cmdline = long_cmd
+c.kernel = fill(10, 3)
+cb: list[int] = bootimg_pack(c)
+t.ok(bootimg_unpack(cb).cmdline == long_cmd, "long cmdline round trip")
+c.cmdline = long_cmd + long_cmd + long_cmd
+t.ok(not raises(bootimg_pack(BootImage()), "boot") and True, "empty image packs")
+too_long: bool = False
+try:
+    bootimg_pack(c)
+except ValueError:
+    too_long = True
+t.ok(too_long, "cmdline over 1536 rejected")
+
+# v1 and v2.
+d1: BootImage = BootImage()
+d1.version = 1
+d1.page_size = 4096
+d1.kernel = fill(5000, 4)
+d1.ramdisk = fill(4096, 5)
+d1.second = fill(10, 6)
+d1.recovery_dtbo = fill(300, 7)
+bytes1: list[int] = bootimg_pack(d1)
+t.ok(u32le(bytes1, 1632) == 300, "v1 recovery dtbo size")
+t.ok(u64le(bytes1, 1636) == 4096 + 8192 + 4096 + 4096, "v1 recovery dtbo offset")
+t.ok(u32le(bytes1, 1644) == 1648, "v1 header size")
+e1: BootImage = bootimg_unpack(bytes1)
+t.ok(e1.recovery_dtbo == d1.recovery_dtbo and e1.second == d1.second and e1.ramdisk == d1.ramdisk, "v1 unpack")
+t.ok(bootimg_pack(e1) == bytes1, "v1 round trip")
+
+d2: BootImage = BootImage()
+d2.version = 2
+d2.kernel = fill(2049, 8)
+d2.ramdisk = fill(1, 9)
+d2.recovery_dtbo = fill(2048, 10)
+d2.dtb = fill(500, 11)
+d2.dtb_addr = 0x1F00000000
+bytes2: list[int] = bootimg_pack(d2)
+t.ok(u32le(bytes2, 1660 - 12) == 500 and u64le(bytes2, 1652) == 0x1F00000000, "v2 dtb fields")
+e2: BootImage = bootimg_unpack(bytes2)
+t.ok(e2.dtb == d2.dtb and e2.dtb_addr == 0x1F00000000 and e2.recovery_dtbo == d2.recovery_dtbo, "v2 unpack")
+t.ok(bootimg_pack(e2) == bytes2, "v2 round trip")
+
+# id: set by update, kept by pack.
+t.ok(len(d2.id) == 0, "id empty by default")
+bootimg_update_id(d2)
+t.ok(len(d2.id) == 32 and d2.id[20] == 0 and d2.id != [0] * 32, "id computed")
+t.ok(bootimg_unpack(bootimg_pack(d2)).id == d2.id, "id survives")
+e2.kernel = fill(2049, 99)
+old_id: list[int] = bootimg_compute_id(d2)
+t.ok(bootimg_compute_id(e2) != old_id, "id depends on kernel")
+
+# Trailing data (AVB footer style) is kept.
+tailed: list[int] = []
+tailed.extend(bytes2)
+tailed.extend(fill(5000, 12))
+f2: BootImage = bootimg_unpack(tailed)
+t.ok(len(f2.tail) == 5000, "tail captured")
+t.ok(bootimg_pack(f2) == tailed, "tail round trip")
+
+# v3 and v4.
+d3: BootImage = BootImage()
+d3.version = 3
+d3.kernel = fill(5000, 13)
+d3.ramdisk = fill(4096, 14)
+d3.cmdline = "androidboot.selinux=permissive"
+d3.os_version = v
+bytes3: list[int] = bootimg_pack(d3)
+t.ok(len(bytes3) == 4096 + 8192 + 4096, "v3 size")
+t.ok(u32le(bytes3, 20) == 1580 and u32le(bytes3, 40) == 3, "v3 header fields")
+e3: BootImage = bootimg_unpack(bytes3)
+t.ok(e3.version == 3 and e3.page_size == 4096 and e3.kernel == d3.kernel and e3.ramdisk == d3.ramdisk and e3.cmdline == d3.cmdline, "v3 unpack")
+t.ok(bootimg_pack(e3) == bytes3, "v3 round trip")
+
+d4: BootImage = BootImage()
+d4.version = 4
+d4.kernel = fill(10, 15)
+d4.ramdisk = fill(20, 16)
+d4.signature = fill(4500, 17)
+bytes4: list[int] = bootimg_pack(d4)
+t.ok(u32le(bytes4, 1580) == 4500 and u32le(bytes4, 20) == 1584, "v4 signature size")
+e4: BootImage = bootimg_unpack(bytes4)
+t.ok(e4.signature == d4.signature and e4.kernel == d4.kernel and bootimg_pack(e4) == bytes4, "v4 round trip")
+
+# Old v0 layout where the version field holds the device tree size, plus bytes after the header.
+q: BootImage = BootImage()
+q.version = 0
+q.kernel = fill(2500, 30)
+q.ramdisk = fill(70, 31)
+q.dtb = fill(1000, 32)
+q.header_pad = [0, 136, 3]
+qb: list[int] = bootimg_pack(q)
+t.ok(u32le(qb, 40) == 1000, "v0 dt size stored in the version field")
+q2: BootImage = bootimg_unpack(qb)
+t.ok(q2.version == 0 and q2.dtb == q.dtb and q2.header_pad == [0, 136, 3] and len(q2.tail) == 0, "v0 device tree and header pad unpack")
+t.ok(bootimg_pack(q2) == qb, "v0 device tree round trip")
+t.ok(len(bootimg_unpack(bytes0).header_pad) == 0, "no header pad when zero")
+
+# Malformed boot images.
+t.ok(raises([], "boot"), "empty rejected")
+t.ok(raises([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48], "boot"), "bad magic rejected")
+t.ok(raises(bytes0[0:3000], "boot"), "truncated v0 rejected")
+t.ok(raises(bytes3[0:5000], "boot"), "truncated v3 kernel rejected")
+t.ok(raises(bytes4[0:4096 * 2], "boot"), "truncated v4 signature rejected")
+bad_page: list[int] = []
+bad_page.extend(bytes0)
+bad_page[36] = 7
+bad_page[37] = 0
+t.ok(raises(bad_page, "boot"), "bad page size rejected")
+huge: list[int] = []
+huge.extend(bytes0)
+huge[8] = 255
+huge[9] = 255
+huge[10] = 255
+huge[11] = 255
+t.ok(raises(huge, "boot"), "huge kernel size rejected")
+
+# Vendor boot v3.
+w3: VendorBoot = VendorBoot()
+w3.version = 3
+w3.vendor_ramdisk = fill(5000, 18)
+w3.dtb = fill(100, 19)
+w3.cmdline = "bootconfig buildconfig=x"
+w3.name = "vend"
+w3.dtb_addr = 0x11000000
+vb3: list[int] = vendor_pack(w3)
+t.ok(bootimg_kind(vb3) == "vendor", "kind vendor")
+t.ok(len(vb3) == 4096 + 8192 + 4096, "vendor v3 size")
+t.ok(u32le(vb3, 2096) == 2112 and u32le(vb3, 24) == 5000 and u32le(vb3, 2100) == 100, "vendor v3 fields")
+x3: VendorBoot = vendor_unpack(vb3)
+t.ok(x3.vendor_ramdisk == w3.vendor_ramdisk and x3.dtb == w3.dtb and x3.cmdline == w3.cmdline and x3.name == "vend" and x3.dtb_addr == 0x11000000, "vendor v3 unpack")
+t.ok(vendor_pack(x3) == vb3, "vendor v3 round trip")
+
+# Vendor boot v4: two fragments, bootconfig.
+w4: VendorBoot = VendorBoot()
+w4.version = 4
+w4.vendor_ramdisk = fill(300, 20)
+w4.dtb = fill(64, 21)
+w4.bootconfig = fill(40, 22)
+r0: VendorRamdisk = VendorRamdisk()
+r0.size = 100
+r0.offset = 0
+r0.kind = 1
+r0.name = "platform"
+r1: VendorRamdisk = VendorRamdisk()
+r1.size = 200
+r1.offset = 100
+r1.kind = 3
+r1.name = "dlkm"
+r1.board_id = [5, 6]
+w4.table = [r0, r1]
+vb4: list[int] = vendor_pack(w4)
+t.ok(u32le(vb4, 2112) == 216 and u32le(vb4, 2116) == 2 and u32le(vb4, 2120) == 108 and u32le(vb4, 2124) == 40, "vendor v4 table header")
+x4: VendorBoot = vendor_unpack(vb4)
+t.ok(len(x4.table) == 2 and x4.table[1].name == "dlkm" and x4.table[1].kind == 3 and x4.table[0].name == "platform", "vendor v4 table")
+t.ok(x4.table[1].board_id[0] == 5 and x4.table[1].board_id[1] == 6 and x4.table[1].board_id[2] == 0, "vendor v4 board ids")
+t.ok(vendor_fragment(x4, 1) == w4.vendor_ramdisk[100:300] and vendor_fragment(x4, 0) == w4.vendor_ramdisk[0:100], "vendor v4 fragments")
+t.ok(x4.bootconfig == w4.bootconfig and x4.dtb == w4.dtb, "vendor v4 bootconfig and dtb")
+t.ok(vendor_pack(x4) == vb4, "vendor v4 round trip")
+
+# Malformed vendor images.
+t.ok(raises([], "vendor"), "vendor empty rejected")
+t.ok(raises(vb3[0:5000], "vendor"), "vendor truncated rejected")
+bad_ver: list[int] = []
+bad_ver.extend(vb3)
+bad_ver[8] = 9
+t.ok(raises(bad_ver, "vendor"), "vendor version 9 rejected")
+bad_frag: list[int] = []
+bad_frag.extend(vb4)
+# first fragment size 100 -> 5000, runs past the 300-byte ramdisk
+bad_frag[4096 + 4096 + 4096] = 136
+bad_frag[4096 + 4096 + 4096 + 1] = 19
+t.ok(raises(bad_frag, "vendor"), "fragment past ramdisk rejected")
+t.ok(align_up(1, 4096) == 4096 and align_up(4096, 4096) == 4096 and align_up(0, 4096) == 0, "align_up")
+
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")

@@ -1,0 +1,183 @@
+"""Unpack a boot or vendor_boot image into a folder and pack it back.
+
+The folder holds one file per section plus `header.txt` (one `key=value` per
+line). Missing section files count as empty. Windows build: uses
+`tigrfs_windows`.
+
+boot:   kernel, ramdisk.img, second, recovery_dtbo, dtb, signature, tail
+vendor: vendor_ramdisk.img, dtb, bootconfig, tail
+"""
+
+import tigrfs_windows as fs
+from bootimg import BootImage, VendorBoot, VendorRamdisk, bootimg_kind, bootimg_unpack, bootimg_pack
+from bootimg import vendor_unpack, vendor_pack
+
+
+def _save(dirname: str, name: str, data: list[int]) -> None:
+    path: str = fs.path_join(dirname, name)
+    if len(data) > 0:
+        fs.write_file(path, data)
+    elif fs.exists(path):
+        fs.remove_file(path)
+
+
+def _load(dirname: str, name: str) -> list[int]:
+    path: str = fs.path_join(dirname, name)
+    if fs.is_file(path):
+        return fs.read_file(path)
+    return []
+
+
+def _parse_config(text: str) -> dict[str, str]:
+    cfg: dict[str, str] = {}
+    for line in text.split("\n"):
+        ln: str = line
+        if len(ln) > 0 and ln[len(ln) - 1] == "\r":
+            ln = ln[0:len(ln) - 1]
+        eq: int = ln.find("=")
+        if eq > 0:
+            cfg[ln[0:eq]] = ln[eq + 1:len(ln)]
+    return cfg
+
+
+def _num(cfg: dict[str, str], key: str, default: int) -> int:
+    if key in cfg:
+        return int(cfg[key])
+    return default
+
+
+def _text(cfg: dict[str, str], key: str) -> str:
+    if key in cfg:
+        return cfg[key]
+    return ""
+
+
+def _id_hex(d: list[int]) -> str:
+    digits: str = "0123456789abcdef"
+    s: str = ""
+    for b in d:
+        s += digits[(b >> 4) & 15] + digits[b & 15]
+    return s
+
+
+def _hex_id(s: str) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i + 1 < len(s):
+        out.append(int(s[i:i + 2], 16))
+        i += 2
+    return out
+
+
+def bootimg_file_unpack(src: str, outdir: str) -> str:
+    """Unpack the image file `src` into folder `outdir` (created if needed).
+    Returns "boot" or "vendor". Raises ValueError for anything else."""
+    data: list[int] = fs.read_file(src)
+    kind: str = bootimg_kind(data)
+    fs.create_dir_all(outdir)
+    cfg: str = ""
+    if kind == "boot":
+        img: BootImage = bootimg_unpack(data)
+        _save(outdir, "kernel", img.kernel)
+        _save(outdir, "ramdisk.img", img.ramdisk)
+        _save(outdir, "second", img.second)
+        _save(outdir, "recovery_dtbo", img.recovery_dtbo)
+        _save(outdir, "dtb", img.dtb)
+        _save(outdir, "signature", img.signature)
+        _save(outdir, "tail", img.tail)
+        cfg = "type=boot\nversion=" + str(img.version) + "\npage_size=" + str(img.page_size) + "\n"
+        cfg += "kernel_addr=" + str(img.kernel_addr) + "\nramdisk_addr=" + str(img.ramdisk_addr) + "\n"
+        cfg += "second_addr=" + str(img.second_addr) + "\ntags_addr=" + str(img.tags_addr) + "\n"
+        cfg += "dtb_addr=" + str(img.dtb_addr) + "\nos_version=" + str(img.os_version) + "\n"
+        cfg += "name=" + img.name + "\ncmdline=" + img.cmdline + "\nid=" + _id_hex(img.id) + "\n"
+        cfg += "header_pad=" + _id_hex(img.header_pad) + "\n"
+    elif kind == "vendor":
+        v: VendorBoot = vendor_unpack(data)
+        _save(outdir, "vendor_ramdisk.img", v.vendor_ramdisk)
+        _save(outdir, "dtb", v.dtb)
+        _save(outdir, "bootconfig", v.bootconfig)
+        _save(outdir, "tail", v.tail)
+        cfg = "type=vendor\nversion=" + str(v.version) + "\npage_size=" + str(v.page_size) + "\n"
+        cfg += "kernel_addr=" + str(v.kernel_addr) + "\nramdisk_addr=" + str(v.ramdisk_addr) + "\n"
+        cfg += "tags_addr=" + str(v.tags_addr) + "\ndtb_addr=" + str(v.dtb_addr) + "\n"
+        cfg += "name=" + v.name + "\ncmdline=" + v.cmdline + "\n"
+        for e in v.table:
+            row: str = str(e.size) + "," + str(e.offset) + "," + str(e.kind) + "," + e.name
+            for b in e.board_id:
+                row += "," + str(b)
+            cfg += "ramdisk=" + row + "\n"
+    else:
+        raise ValueError("bootimg: not a boot or vendor_boot image")
+    fs.write_text(fs.path_join(outdir, "header.txt"), cfg)
+    return kind
+
+
+def bootimg_file_pack(srcdir: str, dst: str) -> str:
+    """Build the image described by folder `srcdir` (as written by
+    `bootimg_file_unpack`) into file `dst`. Returns "boot" or "vendor".
+    Raises ValueError when `header.txt` is missing or invalid."""
+    hp: str = fs.path_join(srcdir, "header.txt")
+    if not fs.is_file(hp):
+        raise ValueError("bootimg: header.txt not found in " + srcdir)
+    cfg: dict[str, str] = _parse_config(fs.read_text(hp))
+    kind: str = _text(cfg, "type")
+    out: list[int] = []
+    if kind == "boot":
+        img: BootImage = BootImage()
+        img.version = _num(cfg, "version", 0)
+        img.page_size = _num(cfg, "page_size", 2048)
+        img.kernel_addr = _num(cfg, "kernel_addr", 0)
+        img.ramdisk_addr = _num(cfg, "ramdisk_addr", 0)
+        img.second_addr = _num(cfg, "second_addr", 0)
+        img.tags_addr = _num(cfg, "tags_addr", 0)
+        img.dtb_addr = _num(cfg, "dtb_addr", 0)
+        img.os_version = _num(cfg, "os_version", 0)
+        img.name = _text(cfg, "name")
+        img.cmdline = _text(cfg, "cmdline")
+        img.id = _hex_id(_text(cfg, "id"))
+        img.header_pad = _hex_id(_text(cfg, "header_pad"))
+        img.kernel = _load(srcdir, "kernel")
+        img.ramdisk = _load(srcdir, "ramdisk.img")
+        img.second = _load(srcdir, "second")
+        img.recovery_dtbo = _load(srcdir, "recovery_dtbo")
+        img.dtb = _load(srcdir, "dtb")
+        img.signature = _load(srcdir, "signature")
+        img.tail = _load(srcdir, "tail")
+        out = bootimg_pack(img)
+    elif kind == "vendor":
+        v: VendorBoot = VendorBoot()
+        v.version = _num(cfg, "version", 3)
+        v.page_size = _num(cfg, "page_size", 4096)
+        v.kernel_addr = _num(cfg, "kernel_addr", 0)
+        v.ramdisk_addr = _num(cfg, "ramdisk_addr", 0)
+        v.tags_addr = _num(cfg, "tags_addr", 0)
+        v.dtb_addr = _num(cfg, "dtb_addr", 0)
+        v.name = _text(cfg, "name")
+        v.cmdline = _text(cfg, "cmdline")
+        v.vendor_ramdisk = _load(srcdir, "vendor_ramdisk.img")
+        v.dtb = _load(srcdir, "dtb")
+        v.bootconfig = _load(srcdir, "bootconfig")
+        v.tail = _load(srcdir, "tail")
+        for line in fs.read_text(hp).split("\n"):
+            ln: str = line
+            if len(ln) > 0 and ln[len(ln) - 1] == "\r":
+                ln = ln[0:len(ln) - 1]
+            if ln[0:8] == "ramdisk=":
+                parts: list[str] = ln[8:len(ln)].split(",")
+                if len(parts) < 4:
+                    raise ValueError("bootimg: bad ramdisk line in header.txt")
+                e: VendorRamdisk = VendorRamdisk()
+                e.size = int(parts[0])
+                e.offset = int(parts[1])
+                e.kind = int(parts[2])
+                e.name = parts[3]
+                k: int = 4
+                while k < len(parts):
+                    e.board_id.append(int(parts[k]))
+                    k += 1
+                v.table.append(e)
+        out = vendor_pack(v)
+    else:
+        raise ValueError("bootimg: header.txt has no valid type")
+    fs.write_file(dst, out)
+    return kind

@@ -1,0 +1,6 @@
+Format definition: Android Open Source Project, system/tools/mkbootimg (include/bootimg/bootimg.h, mkbootimg.py)
+Copyright (C) The Android Open Source Project
+Licensed under the Apache License, Version 2.0 (the license text is in LICENSE-APACHE).
+
+This module contains no AOSP source code. It is written from the header layouts
+described there and checked against hand-built vectors and real boot and recovery images.
