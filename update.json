@@ -1,31 +1,39 @@
 {
-    "name":  "tigr_bootimg",
-    "description":  "Android boot.img and vendor_boot.img (header v0-v4) parser and packer, in pure Tigr.",
-    "summary":  "Split Android boot.img (header v0-v4, incl. old Samsung layouts) and vendor_boot.img (v3-v4) into kernel, ramdisk, dtb and friends, and build them back byte for byte, in memory or to and from a folder.",
-    "domain":  "android-device",
-    "use_when":  "Unpack or repack boot.img, recovery.img, init_boot.img and vendor_boot.img; the ramdisk stays compressed cpio, use tigr_cpio and a decompressor for its contents.",
-    "keywords":  [
-                     "boot.img",
-                     "bootimg",
-                     "vendor_boot",
-                     "init_boot",
-                     "recovery",
-                     "mkbootimg",
-                     "unpackbootimg",
-                     "android",
-                     "ramdisk",
-                     "kernel",
-                     "dtb",
-                     "rom"
-                 ],
-    "latest":  "",
-    "versions":  {
-
-                 },
-    "imports":  [
-                    "bootimg"
-                ],
-    "verified_targets":  [
-
-                         ]
+  "name": "tigr_bootimg",
+  "description": "Android boot.img and vendor_boot.img (header v0-v4) parser and packer, in pure Tigr.",
+  "summary": "Split Android boot.img (header v0-v4, incl. old Samsung layouts) and vendor_boot.img (v3-v4) into kernel, ramdisk, dtb and friends, and build them back byte for byte, in memory or to and from a folder.",
+  "domain": "android-device",
+  "use_when": "Unpack or repack boot.img, recovery.img, init_boot.img and vendor_boot.img; the ramdisk stays compressed cpio, use tigr_cpio and a decompressor for its contents.",
+  "keywords": [
+    "boot.img",
+    "bootimg",
+    "vendor_boot",
+    "init_boot",
+    "recovery",
+    "mkbootimg",
+    "unpackbootimg",
+    "android",
+    "ramdisk",
+    "kernel",
+    "dtb",
+    "rom"
+  ],
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_bootimg/releases/download/v0.1.0/tigr_bootimg-v0.1.0.zip",
+      "sha256": "626d5c03bb922686623952d5e0ad97572032856fa19bf37b6953f8be50ecd8b6",
+      "date": "2026-12-22",
+      "dependencies": {
+        "tigr_fs": "v0.2.2",
+        "tigr_win32": "v0.2.2"
+      }
+    }
+  },
+  "imports": [
+    "bootimg"
+  ],
+  "verified_targets": [
+    "windows-x64"
+  ]
 }
